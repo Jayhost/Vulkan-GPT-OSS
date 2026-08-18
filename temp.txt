@@ -1,0 +1,2407 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { int n; float weight; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < uint(pc.n)) {
+        x[i] += y[i] * pc.weight;
+    }
+}#version 450
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer DstBuf { float dst[]; };
+layout(set = 0, binding = 1) buffer SrcBuf { float src[]; };
+layout(set = 0, binding = 2) buffer WtsBuf { float wts[]; };
+
+layout(push_constant) uniform PC {
+    int n;
+    int expert_idx;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) {
+        dst[i] += src[i] * wts[pc.expert_idx];
+    }
+}#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3) readonly buffer Sinks { float sinks[]; };
+layout(set = 0, binding = 4) writeonly buffer OutBuf { float out_data[]; };
+layout(push_constant) uniform PC {
+    int n_head; int n_head_kv; int head_dim; int pos;
+    int sliding_window; int layer_idx; float scale; float attn_cap;
+} pc;
+
+#define MAX_HD 128
+shared float s_reduce[32];
+shared float s_mat[32][MAX_HD];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint hh = gl_WorkGroupID.x; // 1 workgroup per head
+    
+    if (hh >= uint(pc.n_head)) return;
+    
+    int kvh = int(hh) * pc.n_head_kv / pc.n_head;
+    int hd = pc.head_dim;
+    
+    int start = 0;
+    bool is_sliding = (pc.sliding_window > 0) && (pc.layer_idx % 2 == 0);
+    if (is_sliding) start = max(0, pc.pos - pc.sliding_window + 1);
+    
+    int q_off = int(hh) * hd;
+    int kv_step = pc.n_head_kv * hd;
+    
+    // Pass 1: Find max
+    float mx = -1e30f;
+    for (int p2 = start + int(tid); p2 <= pc.pos; p2 += 32) {
+        int k_off = p2 * kv_step + kvh * hd;
+        float dot = 0.0;
+        for (int d = 0; d < hd; d++) dot += q[q_off + d] * k[k_off + d];
+        dot *= pc.scale;
+        if (pc.attn_cap > 0.0f) dot = tanh(dot / pc.attn_cap) * pc.attn_cap;
+        mx = max(mx, dot);
+    }
+    s_reduce[tid] = mx;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] = max(s_reduce[tid], s_reduce[tid + s]);
+        barrier();
+    }
+    mx = s_reduce[0];
+    
+    float sink_val = sinks[hh];
+    mx = max(mx, sink_val);
+    barrier();
+    
+    // Pass 2: Sum exp
+    float sum = 0.0;
+    for (int p2 = start + int(tid); p2 <= pc.pos; p2 += 32) {
+        int k_off = p2 * kv_step + kvh * hd;
+        float dot = 0.0;
+        for (int d = 0; d < hd; d++) dot += q[q_off + d] * k[k_off + d];
+        dot *= pc.scale;
+        if (pc.attn_cap > 0.0f) dot = tanh(dot / pc.attn_cap) * pc.attn_cap;
+        sum += exp(dot - mx);
+    }
+    s_reduce[tid] = sum;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) s_reduce[tid] += s_reduce[tid + s];
+        barrier();
+    }
+    sum = s_reduce[0];
+    sum += exp(sink_val - mx);
+    barrier();
+    
+    // Pass 3: Accumulate V into shared memory
+    for (int d = 0; d < hd; d++) s_mat[tid][d] = 0.0f;
+    barrier();
+    
+    for (int p2 = start + int(tid); p2 <= pc.pos; p2 += 32) {
+        int k_off = p2 * kv_step + kvh * hd;
+        float dot = 0.0;
+        for (int d = 0; d < hd; d++) dot += q[q_off + d] * k[k_off + d];
+        dot *= pc.scale;
+        if (pc.attn_cap > 0.0f) dot = tanh(dot / pc.attn_cap) * pc.attn_cap;
+        float w = exp(dot - mx) / sum;
+        
+        int v_off = p2 * kv_step + kvh * hd;
+        for (int d = 0; d < hd; d++) s_mat[tid][d] += w * v[v_off + d];
+    }
+    barrier();
+    
+    // Tree reduction across threads for each dimension
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) {
+            for (int d = 0; d < hd; d++) {
+                s_mat[tid][d] += s_mat[tid + s][d];
+            }
+        }
+        barrier();
+    }
+    
+    // Thread 0 writes the final accumulated output
+    if (tid == 0) {
+        for (int d = 0; d < hd; d++) {
+            out_data[q_off + d] = s_mat[0][d];
+        }
+    }
+}#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Src { float src[]; };
+layout(set = 0, binding = 1) buffer Dst { float dst[]; };
+layout(push_constant) uniform PC { int pos; int n_head_kv; int head_dim; } pc;
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    int total = pc.n_head_kv * pc.head_dim;
+    if (tid >= total) return;
+    
+    // KV cache layout: [seq_len, n_head_kv, head_dim]
+    int offset = pc.pos * total + int(tid);
+    dst[offset] = src[tid];
+}#version 450
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbdBuf { uint embd[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf  { float out_data[]; };
+
+layout(push_constant) uniform PC {
+    int token_id;   // which row of the embedding table
+    int n_embd;     // row length (in floats)
+    int type;       // 0=F32, 1=F16, 2=Q4_0
+} pc;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);          // block index (32 elements per block)
+    int blk_start = i * 32;
+    if (blk_start >= pc.n_embd) return;
+
+    if (pc.type == 0) {                             // ---- F32 ----
+        int row_off = pc.token_id * pc.n_embd;
+        for (int j = 0; j < 32 && (blk_start + j) < pc.n_embd; j++) {
+            int byte_off = (row_off + blk_start + j) * 4;
+            uint word = embd[byte_off / 4];
+            uint bits = (word >> ((byte_off % 4) * 8)) & 0xFFFFFFFFu;
+            out_data[blk_start + j] = uintBitsToFloat(bits);
+        }
+    } else if (pc.type == 1) {                      // ---- F16 ----
+        int row_off = pc.token_id * pc.n_embd;
+        for (int j = 0; j < 32 && (blk_start + j) < pc.n_embd; j++) {
+            int byte_off = (row_off + blk_start + j) * 2;
+            uint word = embd[byte_off / 4];
+            uint h    = (word >> ((byte_off % 4) * 8)) & 0xFFFFu;
+            out_data[blk_start + j] = unpackHalf2x16(h).x;
+        }
+    } else {                                        // ---- Q4_0 ----
+        int nblk    = pc.n_embd / 32;
+        int blk_off = pc.token_id * nblk * 18 + i * 18;   // 18 bytes per q4_0 block
+
+        uint word0  = embd[blk_off / 4];
+        uint d_raw  = (word0 >> ((blk_off % 4) * 8)) & 0xFFFFu;
+        float d     = unpackHalf2x16(d_raw).x;
+
+        for (int j = 0; j < 16; j++) {
+            int q_byte_off = blk_off + 2 + j;
+            uint word1 = embd[q_byte_off / 4];
+            uint q_val = (word1 >> ((q_byte_off % 4) * 8)) & 0xFFu;
+            int q0 = int(q_val & 0x0F) - 8;
+            int q1 = int(q_val >> 4)    - 8;
+            out_data[blk_start + j]      = d * float(q0);
+            out_data[blk_start + j + 16] = d * float(q1);
+        }
+    }
+}#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer C { float c[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float bias[]; };
+layout(push_constant) uniform PC { int M; int K; int has_bias; } pc;
+
+shared float s_sums[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= uint(pc.M)) return;
+    
+    float sum = 0.0;
+    int row_offset = int(m) * pc.K;
+    
+    // Read 2 F16 values per iteration (4 bytes per uint) for perfectly coalesced reads
+    for (int k = int(tid) * 2; k < pc.K; k += 32 * 2) {
+        int word_off = (row_offset + k) / 2;
+        uint w = a[word_off];
+        vec2 v = unpackHalf2x16(w);
+        sum += v.x * b[k] + v.y * b[k + 1];
+    }
+    
+    s_sums[tid] = sum;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) s_sums[tid] += s_sums[tid + s];
+        barrier();
+    }
+    
+    if (tid == 0) {
+        float final_sum = s_sums[0];
+        if (pc.has_bias == 1) final_sum += bias[m];
+        c[m] = final_sum;
+    }
+}#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float bias[]; };
+layout(set = 0, binding = 4) readonly buffer MoeW { float moe_w[]; };
+layout(set = 0, binding = 5) readonly buffer TopkIdx { int topk_idx[]; };
+layout(push_constant) uniform PC { int M; int K; int has_bias; int M_per_expert; int accumulate; } pc;
+
+shared float s_sums[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint slot = gl_WorkGroupID.y;
+    if (m >= uint(pc.M)) return;
+    
+    int expert_idx = topk_idx[slot]; // Read expert index dynamically
+    
+    float sum = 0.0;
+    int expert_off = expert_idx * pc.M_per_expert * pc.K;
+    int row_offset = expert_off + int(m) * pc.K;
+    
+    int b_off = (pc.accumulate == 1) ? int(slot) * pc.K : 0;
+    for (int k = int(tid) * 2; k < pc.K; k += 32 * 2) {
+        int word_off = (row_offset + k) / 2;
+        uint w = a[word_off];
+        vec2 v = unpackHalf2x16(w);
+        sum += v.x * b[b_off + k] + v.y * b[b_off + k + 1];
+    }
+    
+    s_sums[tid] = sum;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) s_sums[tid] += s_sums[tid + s];
+        barrier();
+    }
+    
+    if (tid == 0) {
+        float final_sum = s_sums[0];
+        if (pc.has_bias == 1) final_sum += bias[expert_idx * pc.M_per_expert + int(m)];
+        
+        uint out_idx = slot * pc.M + uint(m);
+        if (pc.accumulate == 1) {
+            final_sum *= moe_w[expert_idx]; // ONLY apply MoE weight on Down projection
+        }
+        c[out_idx] = final_sum;
+    }
+}#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer C { float c[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float bias[]; };
+layout(push_constant) uniform PC { int M; int K; int has_bias; } pc;
+
+shared float s_sums[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= uint(pc.M)) return;
+    
+    float sum = 0.0;
+    int row_offset = int(m) * pc.K;
+    
+    for (int k = int(tid); k < pc.K; k += 32) {
+        sum += a[row_offset + k] * b[k];
+    }
+    
+    s_sums[tid] = sum;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) s_sums[tid] += s_sums[tid + s];
+        barrier();
+    }
+    
+    if (tid == 0) {
+        float final_sum = s_sums[0];
+        if (pc.has_bias == 1) final_sum += bias[m];
+        c[m] = final_sum;
+    }
+}#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer A { float a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float bias[]; };
+layout(set = 0, binding = 4) readonly buffer MoeW { float moe_w[]; };
+layout(set = 0, binding = 5) readonly buffer TopkIdx { int topk_idx[]; };
+layout(push_constant) uniform PC { int M; int K; int has_bias; int M_per_expert; int accumulate; } pc;
+
+shared float s_sums[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint slot = gl_WorkGroupID.y;
+    if (m >= uint(pc.M)) return;
+    
+    int expert_idx = topk_idx[slot]; // Read expert index dynamically
+    
+    float sum = 0.0;
+    int expert_off = expert_idx * pc.M_per_expert * pc.K;
+    int row_offset = expert_off + int(m) * pc.K;
+    
+    // Down projection (accumulate=1) reads from per-slot FFN output. Gate/Up read shared normed_buf.
+    int b_off = (pc.accumulate == 1) ? int(slot) * pc.K : 0;
+    for (int k = int(tid); k < pc.K; k += 32) {
+        sum += a[row_offset + k] * b[b_off + k];
+    }
+    
+    s_sums[tid] = sum;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) s_sums[tid] += s_sums[tid + s];
+        barrier();
+    }
+    
+    if (tid == 0) {
+        float final_sum = s_sums[0];
+        if (pc.has_bias == 1) final_sum += bias[expert_idx * pc.M_per_expert + int(m)];
+        
+        uint out_idx = slot * pc.M + uint(m);
+        if (pc.accumulate == 1) {
+            final_sum *= moe_w[expert_idx]; // ONLY apply MoE weight on Down projection
+        }
+        c[out_idx] = final_sum;
+    }
+}#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) writeonly buffer C { float c[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float bias[]; };
+layout(push_constant) uniform PC { int M; int K; int has_bias; } pc;
+
+shared float s_sums[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    if (m >= uint(pc.M)) return;
+    
+    int nblk = pc.K / 32;
+    int row_offset = int(m) * nblk * 18;
+    
+    float sum = 0.0;
+    for (int blk = int(tid); blk < nblk; blk += 32) {
+        int byte_off = row_offset + blk * 18;
+        int w0_off = byte_off / 4;
+        
+        uint words[5];
+        words[0] = a[w0_off];
+        words[1] = a[w0_off + 1];
+        words[2] = a[w0_off + 2];
+        words[3] = a[w0_off + 3];
+        words[4] = a[w0_off + 4];
+        
+        uint shift = (byte_off & 3) * 8;
+        uint d_raw = (words[0] >> shift) & 0xFFFF;
+        float d = unpackHalf2x16(d_raw).x;
+        
+        // Explicitly handle the two possible alignments: shift=0 (byte_off%4==0) and shift=16 (byte_off%4==2)
+        uint qs0 = (shift == 0) ? ((words[0] >> 16) | (words[1] << 16)) : words[1];
+        uint qs1 = (shift == 0) ? ((words[1] >> 16) | (words[2] << 16)) : words[2];
+        uint qs2 = (shift == 0) ? ((words[2] >> 16) | (words[3] << 16)) : words[3];
+        uint qs3 = (shift == 0) ? ((words[3] >> 16) | (words[4] << 16)) : words[4];
+        
+        uint qs_arr[4] = uint[](qs0, qs1, qs2, qs3);
+        for (int i = 0; i < 4; i++) {
+            uint q_val = qs_arr[i];
+            
+            int b0 = int(q_val & 0xFF);
+            int b1 = int((q_val >> 8) & 0xFF);
+            int b2 = int((q_val >> 16) & 0xFF);
+            int b3 = int((q_val >> 24) & 0xFF);
+            
+            int q0_0 = (b0 & 0x0F) - 8;
+            int q1_0 = (b0 >> 4) - 8;
+            int q0_1 = (b1 & 0x0F) - 8;
+            int q1_1 = (b1 >> 4) - 8;
+            int q0_2 = (b2 & 0x0F) - 8;
+            int q1_2 = (b2 >> 4) - 8;
+            int q0_3 = (b3 & 0x0F) - 8;
+            int q1_3 = (b3 >> 4) - 8;
+            
+            int base_k = blk * 32 + i * 4;
+            vec4 b_vec0 = vec4(b[base_k], b[base_k + 1], b[base_k + 2], b[base_k + 3]);
+            vec4 b_vec1 = vec4(b[base_k + 16], b[base_k + 17], b[base_k + 18], b[base_k + 19]);
+            
+            vec4 q0_vec = vec4(float(q0_0), float(q0_1), float(q0_2), float(q0_3)) * d;
+            vec4 q1_vec = vec4(float(q1_0), float(q1_1), float(q1_2), float(q1_3)) * d;
+            
+            sum += dot(q0_vec, b_vec0) + dot(q1_vec, b_vec1);
+        }
+    }
+    
+    s_sums[tid] = sum;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) s_sums[tid] += s_sums[tid + s];
+        barrier();
+    }
+    
+    if (tid == 0) {
+        float final_sum = s_sums[0];
+        if (pc.has_bias == 1) final_sum += bias[m];
+        c[m] = final_sum;
+    }
+}#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer A { uint a[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float bias[]; };
+layout(set = 0, binding = 4) readonly buffer MoeW { float moe_w[]; };
+layout(set = 0, binding = 5) readonly buffer TopkIdx { int topk_idx[]; };
+layout(push_constant) uniform PC { int M; int K; int has_bias; int M_per_expert; int accumulate; } pc;
+
+shared float s_sums[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint slot = gl_WorkGroupID.y;
+    if (m >= uint(pc.M)) return;
+    
+    int expert_idx = topk_idx[slot]; // Read expert index dynamically
+    
+    int nblk = pc.K / 32;
+    int expert_off = expert_idx * pc.M_per_expert * nblk * 18;
+    int row_offset = expert_off + int(m) * nblk * 18;
+    
+    int b_off = (pc.accumulate == 1) ? int(slot) * pc.K : 0;
+    float sum = 0.0;
+    for (int blk = int(tid); blk < nblk; blk += 32) {
+        int byte_off = row_offset + blk * 18;
+        int w0_off = byte_off / 4;
+        
+        uint words[5];
+        words[0] = a[w0_off];
+        words[1] = a[w0_off + 1];
+        words[2] = a[w0_off + 2];
+        words[3] = a[w0_off + 3];
+        words[4] = a[w0_off + 4];
+        
+        uint shift = (byte_off & 3) * 8;
+        uint d_raw = (words[0] >> shift) & 0xFFFF;
+        float d = unpackHalf2x16(d_raw).x;
+        
+        uint qs0 = (shift == 0) ? ((words[0] >> 16) | (words[1] << 16)) : words[1];
+        uint qs1 = (shift == 0) ? ((words[1] >> 16) | (words[2] << 16)) : words[2];
+        uint qs2 = (shift == 0) ? ((words[2] >> 16) | (words[3] << 16)) : words[3];
+        uint qs3 = (shift == 0) ? ((words[3] >> 16) | (words[4] << 16)) : words[4];
+        
+        uint qs_arr[4] = uint[](qs0, qs1, qs2, qs3);
+        for (int i = 0; i < 4; i++) {
+            uint q_val = qs_arr[i];
+            
+            int b0 = int(q_val & 0xFF);
+            int b1 = int((q_val >> 8) & 0xFF);
+            int b2 = int((q_val >> 16) & 0xFF);
+            int b3 = int((q_val >> 24) & 0xFF);
+            
+            int q0_0 = (b0 & 0x0F) - 8;
+            int q1_0 = (b0 >> 4) - 8;
+            int q0_1 = (b1 & 0x0F) - 8;
+            int q1_1 = (b1 >> 4) - 8;
+            int q0_2 = (b2 & 0x0F) - 8;
+            int q1_2 = (b2 >> 4) - 8;
+            int q0_3 = (b3 & 0x0F) - 8;
+            int q1_3 = (b3 >> 4) - 8;
+            
+            int base_k = blk * 32 + i * 4;
+            vec4 b_vec0 = vec4(b[b_off + base_k], b[b_off + base_k + 1], b[b_off + base_k + 2], b[b_off + base_k + 3]);
+            vec4 b_vec1 = vec4(b[b_off + base_k + 16], b[b_off + base_k + 17], b[b_off + base_k + 18], b[b_off + base_k + 19]);
+            
+            vec4 q0_vec = vec4(float(q0_0), float(q0_1), float(q0_2), float(q0_3)) * d;
+            vec4 q1_vec = vec4(float(q1_0), float(q1_1), float(q1_2), float(q1_3)) * d;
+            
+            sum += dot(q0_vec, b_vec0) + dot(q1_vec, b_vec1);
+        }
+    }
+    
+    s_sums[tid] = sum;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1) {
+        if (tid < s) s_sums[tid] += s_sums[tid + s];
+        barrier();
+    }
+    
+    if (tid == 0) {
+        float final_sum = s_sums[0];
+        if (pc.has_bias == 1) final_sum += bias[expert_idx * pc.M_per_expert + int(m)];
+        
+        uint out_idx = slot * uint(pc.M) + m;
+        if (pc.accumulate == 1) {
+            final_sum *= moe_w[expert_idx]; // ONLY apply MoE weight on Down projection
+        }
+        c[out_idx] = final_sum;
+    }
+}#version 450
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0) buffer RouterLogits { float logits[]; };
+layout(set = 0, binding = 1) buffer WeightsOut { float weights[]; };
+layout(set = 0, binding = 2) buffer TopkIdx { int topk_idx[]; };
+
+layout(push_constant) uniform PC { int n_experts; int top_k; } pc;
+
+void main() {
+    float max_val = -1e30f;
+    for (int i = 0; i < pc.n_experts; i++) max_val = max(max_val, logits[i]);
+    
+    bool is_top[64]; // Increased to safely handle up to 64 experts
+    for (int i = 0; i < pc.n_experts; i++) is_top[i] = false;
+    
+    float sum_exp = 0.0;
+    for (int k = 0; k < pc.top_k; k++) {
+        float cur_max = -1e30f;
+        int cur_idx = -1;
+        for (int i = 0; i < pc.n_experts; i++) {
+            if (!is_top[i] && logits[i] > cur_max) {
+                cur_max = logits[i];
+                cur_idx = i;
+            }
+        }
+        is_top[cur_idx] = true;
+        topk_idx[k] = cur_idx;
+        sum_exp += exp(cur_max - max_val);
+    }
+    
+    for (int i = 0; i < pc.n_experts; i++) {
+        if (is_top[i]) weights[i] = exp(logits[i] - max_val) / sum_exp;
+        else weights[i] = 0.0f;
+    }
+}#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Out { float out_data[]; };
+layout(set = 0, binding = 1) readonly buffer In { float in_data[]; };
+layout(push_constant) uniform PC { int n; int n_experts; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < uint(pc.n)) {
+        float sum = 0.0;
+        for (int e = 0; e < pc.n_experts; e++) {
+            sum += in_data[e * pc.n + i];
+        }
+        out_data[i] = sum;
+    }
+}#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(push_constant) uniform PC { int n; float eps; } pc;
+
+shared float s_sums[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+
+    // Each thread computes the sum of squares for all elements it owns
+    float local_sum = 0.0;
+    for (uint i = gid; i < pc.n; i += gl_WorkGroupSize.x * gl_NumWorkGroups.x) {
+        float val = x[i];
+        local_sum += val * val;
+    }
+    s_sums[tid] = local_sum;
+    barrier();
+
+    // Reduction within the (only) workgroup
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) s_sums[tid] += s_sums[tid + s];
+        barrier();
+    }
+
+    float rms = 1.0 / sqrt(s_sums[0] / float(pc.n) + pc.eps);
+
+    // Apply normalisation to all elements assigned to this thread
+    for (uint i = gid; i < pc.n; i += gl_WorkGroupSize.x * gl_NumWorkGroups.x) {
+        y[i] = x[i] * rms * w[i];
+    }
+}#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Cos { float cos_t[]; };
+layout(set = 0, binding = 2) readonly buffer Sin { float sin_t[]; };
+layout(push_constant) uniform PC { int n_head; int head_dim; int pos; } pc;
+
+void main() {
+    uint h = gl_GlobalInvocationID.x;
+    if (h >= uint(pc.n_head)) return;
+    
+    int half_dim = pc.head_dim / 2;
+    int base = int(h) * pc.head_dim;
+    int tbl_off = pc.pos * half_dim;
+    
+    for (int i = 0; i < half_dim; i++) {
+        float x1 = x[base + i];
+        float x2 = x[base + i + half_dim];
+        float c = cos_t[tbl_off + i];
+        float s = sin_t[tbl_off + i];
+        
+        x[base + i]            = x1 * c - x2 * s;
+        x[base + i + half_dim] = x2 * c + x1 * s;
+    }
+}#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Gate { float gate[]; };
+layout(set = 0, binding = 1) readonly buffer Up { float up[]; };
+layout(push_constant) uniform PC { int n_ff; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    if (i < pc.n_ff) {
+        float x_glu = min(gate[slot * pc.n_ff + i], 7.0f);
+        float x_lin = max(-7.0f, min(up[slot * pc.n_ff + i], 7.0f));
+        float out_glu = x_glu / (1.0f + exp(-1.702f * x_glu));
+        gate[slot * pc.n_ff + i] = out_glu * (x_lin + 1.0f);
+    }
+}#version 450
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer Logits { float logits[]; };
+
+layout(push_constant) uniform PC {
+    int   n;
+    float cap;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < uint(pc.n)) {
+        logits[i] = tanh(logits[i] / pc.cap) * pc.cap;
+    }
+}#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <memory>
+
+enum GGUFValueType : uint32_t {
+    GV_UINT8=0, GV_INT8, GV_UINT16, GV_INT16, GV_UINT32, GV_INT32,
+    GV_FLOAT32, GV_BOOL, GV_STRING, GV_ARRAY, GV_UINT64, GV_INT64, GV_FLOAT64
+};
+
+struct GGUFValue {
+    GGUFValueType type;
+    int64_t  i = 0;
+    uint64_t u = 0;
+    double   f = 0;
+    std::string s;
+    std::vector<GGUFValue> arr;
+    GGUFValueType arr_type = GV_UINT8;
+
+    // FIX: Handle unsigned 32-bit integers properly
+    int32_t  i32() const { return type == GV_UINT32 ? (int32_t)u : (int32_t)i; }
+    uint32_t u32() const { return type == GV_UINT32 ? (uint32_t)u : (uint32_t)i; }
+    float    f32() const { return (float)f; }
+    bool     b()   const { return i != 0; }
+};
+
+enum GGMLType : uint32_t { GT_F32=0, GT_F16=1, GT_Q4_0=2, GT_Q4_1=3, GT_Q5_0=6, GT_Q5_1=7, GT_Q8_0=8 };
+
+struct GGUFTensor {
+    std::string name;
+    std::vector<uint64_t> ne;  // dimensions (ne[0] = innermost)
+    uint32_t type;
+    uint64_t offset;
+    const uint8_t* data = nullptr;
+
+    uint64_t nelem() const;
+    uint64_t nbytes() const;
+};
+
+class GGUFFile {
+public:
+    bool load(const std::string& path);
+    const GGUFValue* get(const std::string& key) const;
+    const GGUFTensor* tensor(const std::string& name) const;
+    const std::unordered_map<std::string, GGUFValue>& kv() const { return kv_; }
+    const std::vector<GGUFTensor>& tensors() const { return tensors_; }
+
+private:
+    uint32_t version_ = 0;
+    std::unordered_map<std::string, GGUFValue> kv_;
+    std::vector<GGUFTensor> tensors_;
+    std::unordered_map<std::string, size_t> tensor_idx_;
+    std::vector<uint8_t> buf_;  // whole file in memory
+    uint64_t data_offset_ = 0;
+
+    bool readKV(std::ifstream& f);
+    GGUFValue readValue(std::ifstream& f, GGUFValueType vt);
+};#pragma once
+#include "gguf.h"
+#include "vulkan_backend.h"
+#include <vector>
+#include <string>
+
+float fp16_to_fp32(uint16_t h);
+struct block_q4_0 { uint16_t d; uint8_t qs[16]; };
+    
+struct ModelConfig {
+    std::string arch;
+    int n_layers=0, n_ctx=0, n_embd=0, n_ff=0;
+    int n_head=0, n_head_kv=0, head_dim=0;
+    int n_experts=0, n_experts_per_tok=0;
+    float rope_freq_base=150000.f, rms_eps=1e-5f;
+    int sliding_window=0;
+    float attn_cap=0.f, final_cap=0.f;
+    float q_pre_attn_scalar=0.f;
+    int vocab_size=0, bos_id=0, eos_id=0;
+    bool add_bos=true;
+    
+    int initial_context_length=4096;
+    float rope_scaling_factor=32.0f;
+    float rope_ntk_alpha=1.0f;
+    float rope_ntk_beta=32.0f;
+};
+
+struct LayerTensors {
+    const GGUFTensor *attn_norm=nullptr, *post_attn_norm=nullptr;
+    const GGUFTensor *q=nullptr, *k=nullptr, *v=nullptr, *o=nullptr;
+    const GGUFTensor *q_bias=nullptr, *k_bias=nullptr, *v_bias=nullptr, *o_bias=nullptr;
+    const GGUFTensor *attn_sinks=nullptr;
+    const GGUFTensor *ffn_gate_inp=nullptr, *ffn_gate_inp_bias=nullptr;
+    const GGUFTensor *gate_exps=nullptr, *up_exps=nullptr, *down_exps=nullptr;
+    const GGUFTensor *gate_exps_bias=nullptr, *up_exps_bias=nullptr, *down_exps_bias=nullptr;
+};
+
+struct Model {
+    ModelConfig cfg;
+    const GGUFTensor *token_embd=nullptr;
+    const GGUFTensor *output_norm=nullptr;
+    const GGUFTensor *output=nullptr;
+    std::vector<LayerTensors> layers;
+    bool is_moe=false;
+
+    void load(GGUFFile& gf);
+};
+
+struct KVCache {
+    std::vector<float> k, v;
+    int n_head_kv, head_dim, max_seq;
+    void init(int nk, int hd, int ms) {
+        n_head_kv=nk; head_dim=hd; max_seq=ms;
+        k.resize((size_t)ms*nk*hd, 0);
+        v.resize((size_t)ms*nk*hd, 0);
+    }
+    float* kptr(int pos) { return k.data() + (size_t)pos*n_head_kv*head_dim; }
+    float* vptr(int pos) { return v.data() + (size_t)pos*n_head_kv*head_dim; }
+};
+
+struct Inference {
+    Model* model;
+    VulkanBackend* vk_backend = nullptr;
+    std::vector<KVCache> kv; 
+    std::vector<float> cos_table, sin_table;
+
+    VkBuffer h_buf, normed_buf, q_buf, k_buf, v_buf, attn_out_buf, tmp_buf, logits_buf;
+    VkBuffer gate_out_buf = VK_NULL_HANDLE, up_out_buf = VK_NULL_HANDLE, down_out_buf = VK_NULL_HANDLE, down_out_all_buf = VK_NULL_HANDLE, router_buf = VK_NULL_HANDLE;
+    VkBuffer moe_weights_buf = VK_NULL_HANDLE, topk_indices_buf = VK_NULL_HANDLE;
+    VkBuffer token_embd_buf, output_norm_buf, output_buf;
+    VkBuffer cos_buf, sin_buf;
+    std::vector<VkBuffer> kv_k_buf, kv_v_buf;
+
+    struct VulkanLayerTensors {
+        VkBuffer attn_norm, post_attn_norm, q, k, v, o;
+        VkBuffer q_bias, k_bias, v_bias, o_bias, attn_sinks;
+        VkBuffer ffn_gate_inp, ffn_gate_inp_bias;
+        VkBuffer gate_exps, up_exps, down_exps;
+        VkBuffer gate_exps_bias, up_exps_bias, down_exps_bias;
+    };
+    std::vector<VulkanLayerTensors> vk_layers;
+
+    VkShaderModule rmsnorm_shader, matvec_f32_shader, matvec_f16_shader, matvec_q4_0_shader;
+    VkShaderModule matvec_f32_expert_shader, matvec_f16_expert_shader, matvec_q4_0_expert_shader;
+    VkShaderModule rope_shader, copy_to_kv_shader, attention_shader, swiglu_shader, add_shader;
+    VkShaderModule embed_lookup_shader, tanh_cap_shader;
+    VkShaderModule moe_router_shader, add_moe_shader, reduce_moe_shader;
+
+    int readback_flip = 0; // Tracks double-buffered logits readback offset
+
+    void init(Model* m, VulkanBackend* vk);
+    void forward(int token, int pos);           // submits work, no readback
+    void get_logits(float* logits);             // waits for fence and reads back
+};#pragma once
+#include "gguf.h"
+#include <string>
+#include <vector>
+#include <unordered_map>
+
+class Tokenizer {
+public:
+    bool load(const GGUFFile& gf);
+    std::vector<int> encode(const std::string& text) const;
+    std::string decode(const std::vector<int>& ids) const;
+    int bos_id=0, eos_id=0;
+    bool add_bos=false;
+    int vocab_size=0;
+
+private:
+    std::vector<std::string> vocab_;
+    std::unordered_map<std::string, int> token_to_id_;
+    std::unordered_map<uint64_t, int> merge_rank_;
+    std::unordered_map<std::string, int> special_tokens_;
+
+    std::string byte_encoder_[256];
+    int byte_token_id_[256]; // Fast lookup for byte tokens
+    void initByteEncoder();
+
+    std::vector<int> bpe(const std::string& token) const;
+    static uint64_t pairKey(int a, int b) { return (uint64_t)a << 32 | (uint64_t)b; }
+
+    std::vector<std::string> pretokenize(const std::string& text) const;
+};#pragma once
+#include <vulkan/vulkan.h>
+#include <vector>
+#include <string>
+#include <unordered_map>
+
+struct DescSetKey {
+    VkShaderModule shader;
+    VkBuffer b[8];
+    bool operator==(const DescSetKey& o) const {
+        if (shader != o.shader) return false;
+        for (int i = 0; i < 8; i++) if (b[i] != o.b[i]) return false;
+        return true;
+    }
+};
+
+struct DescSetKeyHash {
+    size_t operator()(const DescSetKey& k) const {
+        size_t h = std::hash<uint64_t>()((uint64_t)k.shader);
+        for (int i = 0; i < 8; i++) {
+            h ^= std::hash<uint64_t>()((uint64_t)k.b[i]) << i;
+        }
+        return h;
+    }
+};
+
+class VulkanBackend {
+public:
+    void init();
+    void cleanup();
+
+    VkBuffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props);
+    void uploadData(VkBuffer dst, const void* data, VkDeviceSize size);
+    void readbackData(VkBuffer src, VkDeviceSize dst_offset, VkDeviceSize size);
+    void* getReadbackPtr() const { return readbackMapped_; }
+    
+    void fillBuffer(VkBuffer buffer, VkDeviceSize size, uint32_t data);
+
+    VkShaderModule createShader(const std::vector<uint32_t>& spirv);
+    void destroyShader(VkShaderModule shader) { if (shader) vkDestroyShaderModule(device_, shader, nullptr); }
+    
+    void beginCommandBuffer();
+    void dispatch(VkShaderModule shader, uint32_t groupX, uint32_t groupY, uint32_t groupZ,
+                  const std::vector<VkBuffer>& bindings, const void* pushConstData, size_t pushConstSize);
+    // FIXED: added include_transfer parameter
+    void barrier(const std::vector<VkBuffer>& bufs, bool include_transfer = false);
+    void endAndSubmitCommandBuffer();
+    
+    void waitFence();
+    void waitIdle();
+
+    VkDevice device() const { return device_; }
+    VkBuffer dummy_buf;
+
+private:
+    VkInstance instance_;
+    VkPhysicalDevice physicalDevice_;
+    VkDevice device_;
+    VkQueue computeQueue_;
+    VkCommandPool commandPool_;
+    VkCommandBuffer commandBuffer_;
+    VkDescriptorPool descPool_;
+    VkDescriptorSetLayout descSetLayout_;
+    VkPipelineLayout pipelineLayout_;
+    VkFence fence_;
+
+    std::unordered_map<VkBuffer, VkDeviceMemory> bufferMemMap_;
+    std::vector<VkPipeline> pendingPipelines_;
+    std::unordered_map<VkShaderModule, VkPipeline> pipelineCache_;
+    
+    // Cache for descriptor sets
+    std::unordered_map<DescSetKey, VkDescriptorSet, DescSetKeyHash> descSetCache_;
+
+    // Staging ring buffer for host-to-device transfers
+    VkBuffer stagingBuffer_;
+    VkDeviceMemory stagingMem_;
+    void* stagingMapped_ = nullptr;
+    VkDeviceSize stagingSize_ = 16 * 1024 * 1024; // 16 MB
+    VkDeviceSize stagingOffset_ = 0;
+
+    // Readback buffer for device-to-host transfers
+    VkBuffer readbackBuffer_;
+    VkDeviceMemory readbackMem_;
+    void* readbackMapped_ = nullptr;
+};#include "gguf.h"
+#include <fstream>
+#include <cstring>
+#include <cassert>
+
+uint64_t GGUFTensor::nelem() const {
+    uint64_t n = 1;
+    for (auto d : ne) n *= d;
+    return n;
+}
+
+uint64_t GGUFTensor::nbytes() const {
+    uint64_t n = nelem();
+    switch (type) {
+        case GT_F32: return n * 4;
+        case GT_F16: return n * 2;
+        case GT_Q4_0: return (n / 32) * 18;
+        case GT_Q4_1: return (n / 32) * 20;
+        case GT_Q5_0: return (n / 32) * 22;
+        case GT_Q5_1: return (n / 32) * 24;
+        case GT_Q8_0: return (n / 32) * 34;
+        default: return n * 4;
+    }
+}
+
+static std::string readStr(std::ifstream& f) {
+    uint64_t n; f.read((char*)&n, 8);
+    std::string s(n, '\0');
+    f.read(s.data(), n);
+    return s;
+}
+
+GGUFValue GGUFFile::readValue(std::ifstream& f, GGUFValueType vt) {
+    GGUFValue v; v.type = vt;
+    switch (vt) {
+        case GV_UINT8:  { uint8_t x;  f.read((char*)&x,1); v.u=x; break; }
+        case GV_INT8:   { int8_t x;   f.read((char*)&x,1); v.i=x; break; }
+        case GV_UINT16: { uint16_t x; f.read((char*)&x,2); v.u=x; break; }
+        case GV_INT16:  { int16_t x;  f.read((char*)&x,2); v.i=x; break; }
+        case GV_UINT32: { uint32_t x; f.read((char*)&x,4); v.u=x; break; }
+        case GV_INT32:  { int32_t x;  f.read((char*)&x,4); v.i=x; break; }
+        case GV_FLOAT32:{ float x;    f.read((char*)&x,4); v.f=x; break; }
+        case GV_BOOL:   { uint8_t x;  f.read((char*)&x,1); v.i=x; break; }
+        case GV_STRING: { v.s = readStr(f); break; }
+        case GV_ARRAY: {
+            uint32_t at; f.read((char*)&at, 4);
+            uint64_t al; f.read((char*)&al, 8);
+            v.arr_type = (GGUFValueType)at;
+            v.arr.reserve(al);
+            for (uint64_t i = 0; i < al; i++)
+                v.arr.push_back(readValue(f, (GGUFValueType)at));
+            break;
+        }
+        case GV_UINT64: { uint64_t x; f.read((char*)&x,8); v.u=x; break; }
+        case GV_INT64:  { int64_t x;  f.read((char*)&x,8); v.i=x; break; }
+        case GV_FLOAT64:{ double x;   f.read((char*)&x,8); v.f=x; break; }
+    }
+    return v;
+}
+
+bool GGUFFile::readKV(std::ifstream& f) {
+    uint64_t nkv; f.read((char*)&nkv, 8);
+    for (uint64_t i = 0; i < nkv; i++) {
+        std::string key = readStr(f);
+        uint32_t vt; f.read((char*)&vt, 4);
+        kv_[key] = readValue(f, (GGUFValueType)vt);
+    }
+    return true;
+}
+
+bool GGUFFile::load(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) { fprintf(stderr, "Cannot open %s\n", path.c_str()); return false; }
+
+    auto fsize = f.tellg();
+    f.seekg(0);
+
+    char magic[4]; f.read(magic, 4);
+    if (memcmp(magic, "GGUF", 4) != 0) { fprintf(stderr, "Not GGUF\n"); return false; }
+
+    f.read((char*)&version_, 4);
+    uint64_t ntensor, nkv;
+    f.read((char*)&ntensor, 8);
+    f.read((char*)&nkv, 8);
+
+    // Read KV metadata
+    for (uint64_t i = 0; i < nkv; i++) {
+        std::string key = readStr(f);
+        uint32_t vt; f.read((char*)&vt, 4);
+        kv_[key] = readValue(f, (GGUFValueType)vt);
+    }
+
+    // Read tensor info
+    tensors_.resize(ntensor);
+    for (uint64_t i = 0; i < ntensor; i++) {
+        auto& t = tensors_[i];
+        t.name = readStr(f);
+        uint32_t ndim; f.read((char*)&ndim, 4);
+        t.ne.resize(ndim);
+        for (uint32_t d = 0; d < ndim; d++) f.read((char*)&t.ne[d], 8);
+        f.read((char*)&t.type, 4);
+        f.read((char*)&t.offset, 8);
+        tensor_idx_[t.name] = i;
+    }
+
+    // Align to 32 bytes
+    auto pos = f.tellg();
+    uint64_t aligned = ((uint64_t)pos + 31) & ~31ULL;
+    f.seekg(aligned);
+    data_offset_ = aligned;
+
+    // Read rest into buffer
+    auto remaining = fsize - (std::streamoff)aligned;
+    buf_.resize(remaining);
+    f.read((char*)buf_.data(), remaining);
+
+    // Set data pointers
+    for (auto& t : tensors_)
+        t.data = buf_.data() + t.offset;
+
+    return true;
+}
+
+const GGUFValue* GGUFFile::get(const std::string& key) const {
+    auto it = kv_.find(key);
+    return it == kv_.end() ? nullptr : &it->second;
+}
+
+const GGUFTensor* GGUFFile::tensor(const std::string& name) const {
+    auto it = tensor_idx_.find(name);
+    if (it == tensor_idx_.end()) return nullptr;
+    return &tensors_[it->second];
+}#include "gguf.h"
+#include "model.h"
+#include "tokenizer.h"
+#include "vulkan_backend.h"
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <chrono>
+#include <algorithm>
+#include <fstream>
+#include <vector>
+#include <random>  
+
+// Returns a uniform random float in [0, 1)
+inline float rng_next() {
+    static thread_local std::mt19937       rng{ std::random_device{}() };
+    static thread_local std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    return dist(rng);
+}
+
+struct SamplerArgs {
+    float temp = 1.0f;
+    int top_k = 0;       
+    float top_p = 1.0f;  
+    float repeat_penalty = 1.0f;
+};
+
+int sample(float* logits, int vocab_size, const SamplerArgs& sa,
+           const std::vector<int>& recent_tokens, float rng_val) {
+    if (sa.repeat_penalty != 1.0f && !recent_tokens.empty()) {
+        for (int t : recent_tokens) {
+            if (t >= 0 && t < vocab_size) {
+                if (logits[t] > 0) logits[t] /= sa.repeat_penalty;
+                else logits[t] *= sa.repeat_penalty;
+            }
+        }
+    }
+
+    if (sa.temp != 1.0f) {
+        for (int i = 0; i < vocab_size; i++) logits[i] /= sa.temp;
+    }
+
+    if (sa.top_k > 0 && sa.top_k < vocab_size) {
+        static std::vector<float> tmp;
+        if ((int)tmp.size() != vocab_size) tmp.resize(vocab_size);
+        memcpy(tmp.data(), logits, vocab_size * 4);
+        std::nth_element(tmp.begin(), tmp.begin() + vocab_size - sa.top_k, tmp.end());
+        float threshold = tmp[vocab_size - sa.top_k];
+        for (int i = 0; i < vocab_size; i++)
+            if (logits[i] < threshold) logits[i] = -1e30f;
+    }
+
+    float mx = logits[0];
+    for (int i = 1; i < vocab_size; i++) mx = std::max(mx, logits[i]);
+    
+    float sum = 0;
+    static std::vector<float> probs;
+    if ((int)probs.size() != vocab_size) probs.resize(vocab_size);
+
+    for (int i = 0; i < vocab_size; i++) {
+        probs[i] = expf(logits[i] - mx);
+        sum += probs[i];
+    }
+    float inv_sum = 1.0f / sum;
+    for (int i = 0; i < vocab_size; i++) probs[i] *= inv_sum;
+
+    if (sa.top_p < 1.0f) {
+        static std::vector<int> idx;
+        if ((int)idx.size() != vocab_size) idx.resize(vocab_size);
+        for (int i = 0; i < vocab_size; i++) idx[i] = i;
+        std::sort(idx.begin(), idx.end(), [&](int a, int b){ return probs[a] > probs[b]; });
+        float cumsum = 0;
+        for (int i = 0; i < vocab_size; i++) {
+            cumsum += probs[idx[i]];
+            if (cumsum > sa.top_p) {
+                for (int j = i + 1; j < vocab_size; j++) probs[idx[j]] = 0;
+                break;
+            }
+        }
+        sum = 0;
+        for (int i = 0; i < vocab_size; i++) sum += probs[i];
+        inv_sum = 1.0f / sum;
+        for (int i = 0; i < vocab_size; i++) probs[i] *= inv_sum;
+    }
+
+    float r = rng_val;
+    float acc = 0;
+    for (int i = 0; i < vocab_size; i++) {
+        acc += probs[i];
+        if (r <= acc) return i;
+    }
+    return vocab_size - 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <model.gguf> \"prompt\" [max_tokens=128] [temp=1.0] [top_k=0] [top_p=1.0]\n", argv[0]);
+        return 1;
+    }
+
+    std::string model_path = argv[1];
+    std::string raw_prompt = argv[2];
+    int max_tokens = argc > 3 ? atoi(argv[3]) : 128;
+    SamplerArgs sa;
+    if (argc > 4) sa.temp = atof(argv[4]);
+    if (argc > 5) sa.top_k = atoi(argv[5]);
+    if (argc > 6) sa.top_p = atof(argv[6]);
+
+    GGUFFile gf;
+    if (!gf.load(model_path)) return 1;
+    printf("GGUF loaded: %zu tensors, %zu KV pairs\n", gf.tensors().size(), gf.kv().size());
+
+    Model model;
+    model.load(gf);
+
+    Tokenizer tok;
+    if (!tok.load(gf)) return 1;
+
+    VulkanBackend vk;
+    vk.init();
+
+    Inference infer;
+
+    auto loadShader = [&](const char* path) -> VkShaderModule {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f.is_open()) {
+            fprintf(stderr, "Failed to open shader: %s\n", path);
+            exit(1);
+        }
+        auto size = f.tellg();
+        std::vector<uint32_t> spirv(size / 4);
+        f.seekg(0);
+        f.read((char*)spirv.data(), size);
+        return vk.createShader(spirv);
+    };
+
+    printf("Loading shaders...\n");
+    infer.rmsnorm_shader = loadShader("shaders/rmsnorm.spv");
+    infer.matvec_f32_shader = loadShader("shaders/matvec_f32.spv");
+    infer.matvec_f16_shader = loadShader("shaders/matvec_f16.spv");
+    infer.matvec_q4_0_shader = loadShader("shaders/matvec_q4_0.spv");
+    infer.matvec_f32_expert_shader = loadShader("shaders/matvec_f32_expert.spv");
+    infer.matvec_f16_expert_shader = loadShader("shaders/matvec_f16_expert.spv");
+    infer.matvec_q4_0_expert_shader = loadShader("shaders/matvec_q4_0_expert.spv");
+    infer.rope_shader = loadShader("shaders/rope.spv");
+    infer.copy_to_kv_shader = loadShader("shaders/copy_to_kv.spv");
+    infer.attention_shader = loadShader("shaders/attention.spv");
+    infer.swiglu_shader = loadShader("shaders/swiglu.spv");
+    infer.add_shader = loadShader("shaders/add.spv");
+    infer.moe_router_shader = loadShader("shaders/moe_router.spv");
+    infer.add_moe_shader = loadShader("shaders/add_moe.spv");
+    infer.embed_lookup_shader = loadShader("shaders/embed_lookup.spv");
+    infer.tanh_cap_shader     = loadShader("shaders/tanh_cap.spv");
+    infer.reduce_moe_shader = loadShader("shaders/reduce_moe.spv"); 
+
+    infer.init(&model, &vk);
+
+    std::string prompt = "<|im_start|>user\n" + raw_prompt + "<|im_end|>\n<|im_start|>assistant\n";
+    
+    std::vector<int> tokens = tok.encode(prompt);
+    printf("Prompt tokens: %zu\n", tokens.size());
+    printf("Tokens: ");
+    for (int t : tokens) printf("%d ", t);
+    printf("\n");
+
+    std::vector<float> logits(model.cfg.vocab_size);
+
+    // --- Prefill Loop ---
+    // We don't need logits for intermediate prefill steps. Submit everything
+    // back-to-back without blocking the CPU. waitFence() in forward() ensures
+    // we don't overwrite scratch buffers still in use by the GPU.
+    auto t0 = std::chrono::steady_clock::now();
+    int pos = 0;
+    for (int t : tokens) {
+        infer.forward(t, pos);
+        pos++;
+    }
+    // Wait for the very last prefill token to finish so we can read logits
+    infer.get_logits(logits.data());
+
+    auto t1 = std::chrono::steady_clock::now();
+    double prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    printf("Prefill: %d tokens in %.0f ms (%.1f tok/s)\n",
+           (int)tokens.size(), prefill_ms, tokens.size() / (prefill_ms/1000));
+
+    printf("\n--- Output ---\n");
+    std::vector<int> generated;
+    std::vector<int> recent;
+
+    // Sample first generated token immediately from prefill output
+    int next = sample(logits.data(), model.cfg.vocab_size, sa, recent, rng_next());
+
+        // --- Generation Loop ---
+    for (int i = 0; i < max_tokens; i++) {
+        if (next == model.cfg.eos_id) {
+            printf("<EOS>\n");
+            break;
+        }
+
+        auto cpu_start = std::chrono::steady_clock::now();
+        
+        // 1. Submit forward pass for the token. GPU starts working immediately.
+        infer.forward(next, pos);
+        pos++;
+
+        auto cpu_end = std::chrono::steady_clock::now();
+        double cpu_ms = std::chrono::duration<double, std::milli>(cpu_end - cpu_start).count();
+
+        // 2. Overlap CPU side string decode/print with GPU execution
+        std::string piece = tok.decode({next});
+        printf("%s", piece.c_str());
+        fflush(stdout);
+
+        generated.push_back(next);
+        recent.push_back(next);
+        if (recent.size() > 64) recent.erase(recent.begin());
+
+        // 3. Block only now that we actually need the logits to sample the next token
+        auto gpu_wait_start = std::chrono::steady_clock::now();
+        infer.get_logits(logits.data());
+        auto gpu_wait_end = std::chrono::steady_clock::now();
+        double gpu_wait_ms = std::chrono::duration<double, std::milli>(gpu_wait_end - gpu_wait_start).count();
+
+        // Print timing for the first 5 tokens to see the split
+        // if (i < 5) {
+        //     printf("\n[Token %d] CPU build: %.2f ms | GPU wait: %.2f ms\n", i, cpu_ms, gpu_wait_ms);
+        // }
+
+        next = sample(logits.data(), model.cfg.vocab_size, sa, recent, rng_next());
+    }
+    printf("\n");
+
+    auto t2 = std::chrono::steady_clock::now();
+    double gen_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    printf("\nGeneration: %d tokens in %.0f ms (%.1f tok/s)\n",
+           (int)generated.size(), gen_ms, generated.size() / (gen_ms/1000));
+
+    // Cleanup shaders to prevent ASAN memory leaks
+    vk.destroyShader(infer.rmsnorm_shader);
+    vk.destroyShader(infer.matvec_f32_shader);
+    vk.destroyShader(infer.matvec_f16_shader);
+    vk.destroyShader(infer.matvec_q4_0_shader);
+    vk.destroyShader(infer.matvec_f32_expert_shader);
+    vk.destroyShader(infer.matvec_f16_expert_shader);
+    vk.destroyShader(infer.matvec_q4_0_expert_shader);
+    vk.destroyShader(infer.rope_shader);
+    vk.destroyShader(infer.copy_to_kv_shader);
+    vk.destroyShader(infer.attention_shader);
+    vk.destroyShader(infer.swiglu_shader);
+    vk.destroyShader(infer.add_shader);
+    vk.destroyShader(infer.moe_router_shader);
+    vk.destroyShader(infer.add_moe_shader);
+    vk.destroyShader(infer.embed_lookup_shader);
+vk.destroyShader(infer.tanh_cap_shader);
+vk.destroyShader(infer.reduce_moe_shader); 
+
+    vk.cleanup();
+    return 0;
+}#include "model.h"
+#include "vulkan_backend.h"
+#include <cmath>
+#include <algorithm>
+#include <cstring>
+
+// Push constant structs (must match shader layouts exactly)
+struct ExpertPC { int M; int K; int has_bias; int M_per_expert; int accumulate; } exp_pc;
+struct AddPC { int n; float weight; } add_pc;
+struct MoeRouterPC { int n_experts; int top_k; } moe_router_pc;
+struct AddMoePC { int n; int expert_idx; } add_moe_pc;
+struct ReduceMoePC { int n; int n_experts; } reduce_moe_pc;
+struct RmsNormPC { int n; float eps; } rms_pc;
+struct MatVecPC { int M; int K; int has_bias; } matvec_pc;
+struct RoPEPC { int n_head; int head_dim; int pos; } rope_pc;
+struct CopyKVPC { int pos; int n_head_kv; int head_dim; } ckv_pc;
+struct AttnPC {
+    int n_head; int n_head_kv; int head_dim; int pos;
+    int sliding_window; int layer_idx; float scale; float attn_cap;
+} attn_pc;
+
+float fp16_to_fp32(uint16_t h) {
+    uint32_t sign = (h >> 15) & 1;
+    uint32_t exp  = (h >> 10) & 0x1f;
+    uint32_t mant = h & 0x3ff;
+    uint32_t f;
+    if (exp == 0) {
+        if (mant == 0) f = sign << 31;
+        else {
+            int e = -1;
+            do { e++; mant <<= 1; } while (!(mant & 0x400));
+            mant &= 0x3ff;
+            f = (sign<<31) | ((uint32_t)(127-15-e)<<23) | (mant<<13);
+        }
+    } else if (exp == 31) {
+        f = (sign<<31) | (0xff<<23) | (mant<<13);
+    } else {
+        f = (sign<<31) | ((exp+127-15)<<23) | (mant<<13);
+    }
+    float r; memcpy(&r, &f, 4); return r;
+}
+
+VkBuffer uploadTensor(VulkanBackend& vk, const GGUFTensor* t) {
+    if (!t) return VK_NULL_HANDLE;
+    VkBuffer buf = vk.createBuffer(t->nbytes(),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    vk.uploadData(buf, t->data, t->nbytes());
+    return buf;
+}
+
+void Model::load(GGUFFile& gf) {
+    auto* arch = gf.get("general.architecture");
+    cfg.arch = arch ? arch->s : "gpt-oss";
+    std::string p = cfg.arch + ".";
+
+    auto get = [&](const std::string& k, int def=0) -> int {
+        auto* v = gf.get(k); return v ? v->i32() : def;
+    };
+    auto getf = [&](const std::string& k, float def=0) -> float {
+        auto* v = gf.get(k); return v ? v->f32() : def;
+    };
+    auto getb = [&](const std::string& k, bool def=false) -> bool {
+        auto* v = gf.get(k); return v ? v->b() : def;
+    };
+
+    cfg.n_layers   = get(p+"block_count");
+    cfg.n_ctx      = 4096;
+    cfg.n_embd     = get(p+"embedding_length");
+    cfg.n_ff       = get(p+"feed_forward_length");
+    cfg.n_head     = get(p+"attention.head_count");
+    cfg.n_head_kv  = get(p+"attention.head_count_kv", cfg.n_head);
+    cfg.head_dim   = get(p+"attention.key_length", 64);
+    cfg.n_experts  = get(p+"expert_count", 0);
+    cfg.n_experts_per_tok = get(p+"expert_used_count", 0);
+    
+    cfg.rope_freq_base = getf(p+"rope.freq_base", 150000.f);
+    cfg.rms_eps    = getf(p+"attention.layer_norm_rms_epsilon", 1e-6f);
+    cfg.sliding_window = get(p+"attention.sliding_window", 0);
+    
+    cfg.attn_cap = getf(p+"attn_cap", 0.0f);
+    cfg.final_cap = getf(p+"final_cap", 0.0f);
+    cfg.q_pre_attn_scalar = getf(p+"q_pre_attn_scalar", 0.0f);
+    cfg.vocab_size = get(p+"vocab_size", 0);
+    cfg.bos_id     = get("tokenizer.ggml.bos_token_id", 0);
+    cfg.eos_id     = get("tokenizer.ggml.eos_token_id", 0);
+    cfg.add_bos    = getb("tokenizer.ggml.add_bos_token", false);
+
+    cfg.rope_scaling_factor    = getf(p+"rope.scaling.factor", 32.0f);
+    cfg.rope_ntk_alpha         = getf(p+"rope.ntk_alpha", 1.0f);
+    cfg.rope_ntk_beta          = getf(p+"rope.ntk_beta", 32.0f);
+    cfg.initial_context_length = get(p+"rope.scaling.original_context_length", 4096);
+
+    token_embd  = gf.tensor("token_embd.weight");
+    output_norm = gf.tensor("output_norm.weight");
+    output      = gf.tensor("output.weight");
+
+    if (cfg.n_layers == 0) {
+        int max_blk = -1;
+        for (const auto& t : gf.tensors()) {
+            if (t.name.rfind("blk.", 0) == 0) {
+                int idx = std::stoi(t.name.substr(4));
+                if (idx > max_blk) max_blk = idx;
+            }
+        }
+        cfg.n_layers = max_blk + 1;
+    }
+    if (cfg.n_embd == 0 && token_embd) cfg.n_embd = token_embd->ne[0];
+    if (cfg.vocab_size == 0 && token_embd) cfg.vocab_size = token_embd->ne[1];
+
+    const GGUFTensor* q_b = gf.tensor("blk.0.attn_q.bias");
+    if (q_b) {
+        if (cfg.n_head == 0) cfg.n_head = q_b->ne[0] / cfg.head_dim;
+    }
+    const GGUFTensor* k_b = gf.tensor("blk.0.attn_k.bias");
+    if (k_b) {
+        if (cfg.n_head_kv == 0) cfg.n_head_kv = k_b->ne[0] / cfg.head_dim;
+    }
+    const GGUFTensor* gate_inp = gf.tensor("blk.0.ffn_gate_inp.weight");
+    if (gate_inp) {
+        if (cfg.n_experts == 0) cfg.n_experts = gate_inp->ne[1];
+        if (cfg.n_experts_per_tok == 0) cfg.n_experts_per_tok = cfg.n_experts;
+    }
+    const GGUFTensor* gate_exps = gf.tensor("blk.0.ffn_gate_exps.weight");
+    if (gate_exps && cfg.n_ff == 0) cfg.n_ff = gate_exps->ne[1];
+
+    if (cfg.n_ctx <= 0) cfg.n_ctx = 4096;
+    if (cfg.n_embd == 0) cfg.n_embd = 2880;
+    if (cfg.n_ff == 0) cfg.n_ff = 2880;
+    if (cfg.n_layers == 0) cfg.n_layers = 24;
+    if (cfg.head_dim == 0) cfg.head_dim = 64;
+    if (cfg.n_head == 0) cfg.n_head = 64;
+    if (cfg.n_head_kv == 0) cfg.n_head_kv = 8;
+    if (cfg.n_experts == 0) cfg.n_experts = 4;
+    if (cfg.n_experts_per_tok == 0) cfg.n_experts_per_tok = 4;
+
+    layers.resize(cfg.n_layers);
+    for (int i = 0; i < cfg.n_layers; i++) {
+        auto& L = layers[i];
+        std::string b = "blk." + std::to_string(i) + ".";
+        L.attn_norm = gf.tensor(b+"attn_norm.weight");
+        L.post_attn_norm = gf.tensor(b+"post_attention_norm.weight");
+        if (!L.post_attn_norm) L.post_attn_norm = gf.tensor(b+"ffn_norm.weight");
+        
+        L.q = gf.tensor(b+"attn_q.weight");
+        L.k = gf.tensor(b+"attn_k.weight");
+        L.v = gf.tensor(b+"attn_v.weight");
+        L.o = gf.tensor(b+"attn_output.weight");
+        
+        L.q_bias = gf.tensor(b+"attn_q.bias");
+        L.k_bias = gf.tensor(b+"attn_k.bias");
+        L.v_bias = gf.tensor(b+"attn_v.bias");
+        L.o_bias = gf.tensor(b+"attn_output.bias");
+        
+        L.attn_sinks = gf.tensor(b+"attn_sinks.weight");
+        
+        L.ffn_gate_inp = gf.tensor(b+"ffn_gate_inp.weight");
+        L.ffn_gate_inp_bias = gf.tensor(b+"ffn_gate_inp.bias");
+        L.gate_exps = gf.tensor(b+"ffn_gate_exps.weight");
+        L.up_exps   = gf.tensor(b+"ffn_up_exps.weight");
+        L.down_exps = gf.tensor(b+"ffn_down_exps.weight");
+        L.gate_exps_bias = gf.tensor(b+"ffn_gate_exps.bias");
+        L.up_exps_bias   = gf.tensor(b+"ffn_up_exps.bias");
+        L.down_exps_bias = gf.tensor(b+"ffn_down_exps.bias");
+    }
+
+    is_moe = (cfg.n_experts > 0);
+}
+
+void Inference::init(Model* m, VulkanBackend* vk) {
+    model = m;
+    vk_backend = vk;
+    auto& cfg = m->cfg;
+
+    // All scratch buffers are strictly DEVICE_LOCAL now. No host visible mappings.
+    h_buf = vk_backend->createBuffer(cfg.n_embd * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    normed_buf = vk_backend->createBuffer(cfg.n_embd * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    q_buf = vk_backend->createBuffer(cfg.n_head * cfg.head_dim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    k_buf = vk_backend->createBuffer(cfg.n_head_kv * cfg.head_dim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    v_buf = vk_backend->createBuffer(cfg.n_head_kv * cfg.head_dim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    attn_out_buf = vk_backend->createBuffer(std::max(cfg.n_embd, cfg.n_head * cfg.head_dim) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    tmp_buf = vk_backend->createBuffer(std::max(cfg.n_embd, cfg.n_ff) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    logits_buf = vk_backend->createBuffer(cfg.vocab_size * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    // Single buffers for batched expert execution (replaces old double‑buffered arrays)
+    gate_out_buf = vk_backend->createBuffer(cfg.n_experts_per_tok * cfg.n_ff * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    up_out_buf   = vk_backend->createBuffer(cfg.n_experts_per_tok * cfg.n_ff * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    down_out_buf = vk_backend->createBuffer(cfg.n_embd * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    down_out_all_buf = vk_backend->createBuffer(cfg.n_experts_per_tok * cfg.n_embd * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    router_buf = vk_backend->createBuffer(cfg.n_experts * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    moe_weights_buf = vk_backend->createBuffer(cfg.n_experts * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    topk_indices_buf = vk_backend->createBuffer(cfg.n_experts_per_tok * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    // Batch all initial uploads via the ring buffer in a single command buffer
+    vk_backend->beginCommandBuffer();
+
+    token_embd_buf = uploadTensor(*vk_backend, m->token_embd);
+    output_norm_buf = uploadTensor(*vk_backend, m->output_norm);
+    output_buf = uploadTensor(*vk_backend, m->output);
+    if (output_buf == VK_NULL_HANDLE) output_buf = token_embd_buf;
+
+    vk_layers.resize(cfg.n_layers);
+    for (int i = 0; i < cfg.n_layers; i++) {
+        auto& L = m->layers[i];
+        auto& VL = vk_layers[i];
+        VL.attn_norm = uploadTensor(*vk_backend, L.attn_norm);
+        VL.post_attn_norm = uploadTensor(*vk_backend, L.post_attn_norm);
+        VL.q = uploadTensor(*vk_backend, L.q);
+        VL.k = uploadTensor(*vk_backend, L.k);
+        VL.v = uploadTensor(*vk_backend, L.v);
+        VL.o = uploadTensor(*vk_backend, L.o);
+        VL.q_bias = uploadTensor(*vk_backend, L.q_bias);
+        VL.k_bias = uploadTensor(*vk_backend, L.k_bias);
+        VL.v_bias = uploadTensor(*vk_backend, L.v_bias);
+        VL.o_bias = uploadTensor(*vk_backend, L.o_bias);
+        VL.attn_sinks = uploadTensor(*vk_backend, L.attn_sinks);
+        VL.ffn_gate_inp = uploadTensor(*vk_backend, L.ffn_gate_inp);
+        VL.ffn_gate_inp_bias = uploadTensor(*vk_backend, L.ffn_gate_inp_bias);
+        VL.gate_exps = uploadTensor(*vk_backend, L.gate_exps);
+        VL.up_exps = uploadTensor(*vk_backend, L.up_exps);
+        VL.down_exps = uploadTensor(*vk_backend, L.down_exps);
+        VL.gate_exps_bias = uploadTensor(*vk_backend, L.gate_exps_bias);
+        VL.up_exps_bias = uploadTensor(*vk_backend, L.up_exps_bias);
+        VL.down_exps_bias = uploadTensor(*vk_backend, L.down_exps_bias);
+    }
+
+    kv_k_buf.resize(cfg.n_layers);
+    kv_v_buf.resize(cfg.n_layers);
+    size_t kv_size = (size_t)cfg.n_ctx * cfg.n_head_kv * cfg.head_dim * 4;
+    for (int i = 0; i < cfg.n_layers; i++) {
+        kv_k_buf[i] = vk_backend->createBuffer(kv_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        kv_v_buf[i] = vk_backend->createBuffer(kv_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vk_backend->fillBuffer(kv_k_buf[i], kv_size, 0);
+        vk_backend->fillBuffer(kv_v_buf[i], kv_size, 0);
+    }
+
+    int hd = cfg.head_dim;
+    int half = hd / 2;
+    std::vector<float> inv_freq(half);
+    for (int i = 0; i < half; i++) {
+        inv_freq[i] = 1.0f / powf(cfg.rope_freq_base, (float)(2*i) / hd);
+    }
+
+    float concentration = 1.0f;
+    if (cfg.rope_scaling_factor > 1.0f) {
+        concentration = 0.1f * logf(cfg.rope_scaling_factor) + 1.0f;
+        float low = (float)half * logf((float)cfg.initial_context_length / (cfg.rope_ntk_beta * 2.0f * (float)M_PI)) / logf(cfg.rope_freq_base);
+        float high = (float)half * logf((float)cfg.initial_context_length / (cfg.rope_ntk_alpha * 2.0f * (float)M_PI)) / logf(cfg.rope_freq_base);
+        for (int i = 0; i < half; i++) {
+            float freq_extra = 1.0f / powf(cfg.rope_freq_base, (float)(2*i) / hd);
+            float freq_inter = 1.0f / (cfg.rope_scaling_factor * powf(cfg.rope_freq_base, (float)(2*i) / hd));
+            float ramp = ((float)i - low) / (high - low);
+            float mask = 1.0f - std::max(0.0f, std::min(1.0f, ramp));
+            inv_freq[i] = freq_inter * (1.0f - mask) + freq_extra * mask;
+        }
+    }
+
+    cos_table.resize((size_t)cfg.n_ctx * half);
+    sin_table.resize((size_t)cfg.n_ctx * half);
+    for (int pos = 0; pos < cfg.n_ctx; pos++) {
+        for (int i = 0; i < half; i++) {
+            float angle = pos * inv_freq[i];
+            cos_table[(size_t)pos*half + i] = cosf(angle) * concentration;
+            sin_table[(size_t)pos*half + i] = sinf(angle) * concentration;
+        }
+    }
+
+    cos_buf = vk_backend->createBuffer(cos_table.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    sin_buf = vk_backend->createBuffer(sin_table.size() * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    vk_backend->uploadData(cos_buf, cos_table.data(), cos_table.size() * 4);
+    vk_backend->uploadData(sin_buf, sin_table.data(), sin_table.size() * 4);
+
+    vk_backend->endAndSubmitCommandBuffer();
+    vk_backend->waitFence();
+}
+
+void Inference::forward(int token, int pos) {
+    vk_backend->beginCommandBuffer();
+
+    auto& cfg = model->cfg;
+    int hd = cfg.head_dim;
+    int half = hd / 2;
+    int n_embd = cfg.n_embd;
+
+    auto get_matvec_shader = [&](const GGUFTensor* t, bool expert) -> VkShaderModule {
+        if (!t) return expert ? matvec_q4_0_expert_shader : matvec_q4_0_shader;
+        if (t->type == GT_F32) return expert ? matvec_f32_expert_shader : matvec_f32_shader;
+        if (t->type == GT_F16) return expert ? matvec_f16_expert_shader : matvec_f16_shader;
+        return expert ? matvec_q4_0_expert_shader : matvec_q4_0_shader;
+    };
+
+    for (int li = 0; li < cfg.n_layers; li++) {
+        auto& L = model->layers[li];
+        auto& VL = vk_layers[li];
+
+        if (li == 0) {
+            struct EmbedPC { int token_id; int n_embd; int type; } embed_pc;
+            embed_pc.token_id = token;
+            embed_pc.n_embd   = n_embd;
+            embed_pc.type     = (model->token_embd->type == GT_F32) ? 0 :
+                                (model->token_embd->type == GT_F16) ? 1 : 2;
+            vk_backend->dispatch(embed_lookup_shader, (n_embd + 31) / 32, 1, 1,
+                                 { token_embd_buf, h_buf },
+                                 &embed_pc, sizeof(EmbedPC));
+            vk_backend->barrier({ h_buf });
+        }
+
+        // --- Attention RMSNorm ---
+        rms_pc.n = n_embd; rms_pc.eps = cfg.rms_eps;
+        vk_backend->dispatch(rmsnorm_shader, 1, 1, 1,
+                             {h_buf, VL.attn_norm, normed_buf}, &rms_pc, sizeof(RmsNormPC));
+        vk_backend->barrier({normed_buf});
+
+        // --- Q, K, V projections ---
+        matvec_pc.K = n_embd; matvec_pc.has_bias = 1;
+
+        matvec_pc.M = cfg.n_head * hd;
+        vk_backend->dispatch(get_matvec_shader(L.q, false), matvec_pc.M, 1, 1,
+                             {VL.q, normed_buf, q_buf, VL.q_bias}, &matvec_pc, sizeof(MatVecPC));
+
+        matvec_pc.M = cfg.n_head_kv * hd;
+        vk_backend->dispatch(get_matvec_shader(L.k, false), matvec_pc.M, 1, 1,
+                             {VL.k, normed_buf, k_buf, VL.k_bias}, &matvec_pc, sizeof(MatVecPC));
+        vk_backend->dispatch(get_matvec_shader(L.v, false), matvec_pc.M, 1, 1,
+                             {VL.v, normed_buf, v_buf, VL.v_bias}, &matvec_pc, sizeof(MatVecPC));
+        vk_backend->barrier({q_buf, k_buf, v_buf});
+
+        // --- RoPE on Q and K ---
+        rope_pc.head_dim = hd; rope_pc.pos = pos;
+        rope_pc.n_head = cfg.n_head;
+        vk_backend->dispatch(rope_shader, rope_pc.n_head, 1, 1, {q_buf, cos_buf, sin_buf}, &rope_pc, sizeof(RoPEPC));
+        rope_pc.n_head = cfg.n_head_kv;
+        vk_backend->dispatch(rope_shader, rope_pc.n_head, 1, 1, {k_buf, cos_buf, sin_buf}, &rope_pc, sizeof(RoPEPC));
+        vk_backend->barrier({q_buf, k_buf});
+
+        // --- Copy K, V into KV cache ---
+        ckv_pc.pos = pos; ckv_pc.n_head_kv = cfg.n_head_kv; ckv_pc.head_dim = hd;
+        vk_backend->dispatch(copy_to_kv_shader, (cfg.n_head_kv * hd + 255)/256, 1, 1,
+                             {k_buf, kv_k_buf[li]}, &ckv_pc, sizeof(CopyKVPC));
+        vk_backend->dispatch(copy_to_kv_shader, (cfg.n_head_kv * hd + 255)/256, 1, 1,
+                             {v_buf, kv_v_buf[li]}, &ckv_pc, sizeof(CopyKVPC));
+        vk_backend->barrier({q_buf, kv_k_buf[li], kv_v_buf[li]});
+
+        // --- Attention ---
+        attn_pc.n_head = cfg.n_head; attn_pc.n_head_kv = cfg.n_head_kv;
+        attn_pc.head_dim = hd; attn_pc.pos = pos;
+        attn_pc.sliding_window = cfg.sliding_window; attn_pc.layer_idx = li;
+        attn_pc.scale = cfg.q_pre_attn_scalar > 0.0f ? cfg.q_pre_attn_scalar : (1.0f / sqrtf((float)hd));
+        attn_pc.attn_cap = cfg.attn_cap;
+        vk_backend->dispatch(attention_shader, cfg.n_head, 1, 1,
+                             {q_buf, kv_k_buf[li], kv_v_buf[li], VL.attn_sinks, attn_out_buf},
+                             &attn_pc, sizeof(AttnPC));
+        vk_backend->barrier({attn_out_buf});
+
+        // --- Output projection ---
+        matvec_pc.M = n_embd; matvec_pc.K = cfg.n_head * hd;
+        vk_backend->dispatch(get_matvec_shader(L.o, false), matvec_pc.M, 1, 1,
+                             {VL.o, attn_out_buf, tmp_buf, VL.o_bias}, &matvec_pc, sizeof(MatVecPC));
+        vk_backend->barrier({tmp_buf});
+
+        // --- Residual add ---
+        add_pc.n = n_embd; add_pc.weight = 1.0f;
+        vk_backend->dispatch(add_shader, (n_embd + 255)/256, 1, 1, {h_buf, tmp_buf}, &add_pc, sizeof(AddPC));
+        vk_backend->barrier({h_buf});
+
+        // --- FFN RMSNorm ---
+        rms_pc.n = n_embd;
+        vk_backend->dispatch(rmsnorm_shader, 1, 1, 1,
+                             {h_buf, VL.post_attn_norm, normed_buf}, &rms_pc, sizeof(RmsNormPC));
+        vk_backend->barrier({normed_buf});
+
+        // --- Router ---
+        matvec_pc.M = cfg.n_experts; matvec_pc.K = n_embd; matvec_pc.has_bias = 1;
+        vk_backend->dispatch(get_matvec_shader(L.ffn_gate_inp, false), matvec_pc.M, 1, 1,
+                             {VL.ffn_gate_inp, normed_buf, router_buf, VL.ffn_gate_inp_bias}, &matvec_pc, sizeof(MatVecPC));
+        vk_backend->barrier({router_buf});
+
+        // --- MoE routing (softmax + top‑k) ---
+        moe_router_pc.n_experts = cfg.n_experts;
+        moe_router_pc.top_k = cfg.n_experts_per_tok;
+        vk_backend->dispatch(moe_router_shader, 1, 1, 1,
+                             {router_buf, moe_weights_buf, topk_indices_buf}, &moe_router_pc, sizeof(MoeRouterPC));
+        vk_backend->barrier({moe_weights_buf, topk_indices_buf});
+
+        // --- Gate + Up (all top_k experts in one dispatch) ---
+        exp_pc.K = n_embd; exp_pc.has_bias = 1; exp_pc.M_per_expert = cfg.n_ff;
+        exp_pc.M = cfg.n_ff; exp_pc.accumulate = 0;
+
+        vk_backend->dispatch(get_matvec_shader(L.gate_exps, true), exp_pc.M, cfg.n_experts_per_tok, 1,
+                             {VL.gate_exps, normed_buf, gate_out_buf, VL.gate_exps_bias, moe_weights_buf, topk_indices_buf}, &exp_pc, sizeof(ExpertPC));
+        vk_backend->dispatch(get_matvec_shader(L.up_exps, true), exp_pc.M, cfg.n_experts_per_tok, 1,
+                             {VL.up_exps, normed_buf, up_out_buf, VL.up_exps_bias, moe_weights_buf, topk_indices_buf}, &exp_pc, sizeof(ExpertPC));
+        vk_backend->barrier({gate_out_buf, up_out_buf});
+
+        // --- SwiGLU (all top_k experts in one dispatch) ---
+        int n_ff = cfg.n_ff;
+        vk_backend->dispatch(swiglu_shader, (n_ff + 255)/256, cfg.n_experts_per_tok, 1, {gate_out_buf, up_out_buf}, &n_ff, sizeof(int));
+        vk_backend->barrier({gate_out_buf});
+
+        // --- Down projection (all top_k experts in one dispatch) ---
+        exp_pc.M = n_embd;
+        exp_pc.K = cfg.n_ff;
+        exp_pc.M_per_expert = n_embd;
+        exp_pc.accumulate = 1;
+        vk_backend->dispatch(get_matvec_shader(L.down_exps, true), exp_pc.M, cfg.n_experts_per_tok, 1,
+                             {VL.down_exps, gate_out_buf, down_out_all_buf, VL.down_exps_bias, moe_weights_buf, topk_indices_buf}, &exp_pc, sizeof(ExpertPC));
+        vk_backend->barrier({down_out_all_buf});
+
+        // --- Reduce experts to down_out_buf ---
+        reduce_moe_pc.n = n_embd;
+        reduce_moe_pc.n_experts = cfg.n_experts_per_tok;
+        vk_backend->dispatch(reduce_moe_shader, (n_embd + 255)/256, 1, 1, {down_out_buf, down_out_all_buf}, &reduce_moe_pc, sizeof(ReduceMoePC));
+        vk_backend->barrier({down_out_buf});
+
+        // --- Final residual add ---
+        add_pc.n = n_embd; add_pc.weight = 1.0f;
+        vk_backend->dispatch(add_shader, (n_embd + 255)/256, 1, 1, {h_buf, down_out_buf}, &add_pc, sizeof(AddPC));
+        vk_backend->barrier({h_buf});
+    }
+
+    // ================================================================
+    // Final norm + output projection
+    // ================================================================
+    rms_pc.n = cfg.n_embd; rms_pc.eps = cfg.rms_eps;
+    vk_backend->dispatch(rmsnorm_shader, 1, 1, 1,
+                         {h_buf, output_norm_buf, normed_buf}, &rms_pc, sizeof(RmsNormPC));
+    vk_backend->barrier({normed_buf});
+
+    matvec_pc.M = cfg.vocab_size; matvec_pc.K = cfg.n_embd; matvec_pc.has_bias = 0;
+    const GGUFTensor* out_tensor = model->output ? model->output : model->token_embd;
+    VkShaderModule out_shader = matvec_q4_0_shader;
+    if (out_tensor) {
+        if (out_tensor->type == GT_F32) out_shader = matvec_f32_shader;
+        else if (out_tensor->type == GT_F16) out_shader = matvec_f16_shader;
+    }
+    vk_backend->dispatch(out_shader, matvec_pc.M, 1, 1,
+                         {output_buf, normed_buf, logits_buf, VK_NULL_HANDLE}, &matvec_pc, sizeof(MatVecPC));
+
+    if (cfg.final_cap > 0.0f) {
+        vk_backend->barrier({ logits_buf });
+        struct TanhCapPC { int n; float cap; } tc_pc;
+        tc_pc.n   = cfg.vocab_size;
+        tc_pc.cap = cfg.final_cap;
+        vk_backend->dispatch(tanh_cap_shader,
+                             (cfg.vocab_size + 255) / 256, 1, 1,
+                             { logits_buf },
+                             &tc_pc, sizeof(TanhCapPC));
+    }
+
+    vk_backend->barrier({logits_buf});
+    VkDeviceSize logits_offset = readback_flip ? 0 : 1048576;
+    vk_backend->readbackData(logits_buf, logits_offset, cfg.vocab_size * 4);
+
+    vk_backend->endAndSubmitCommandBuffer();
+}
+
+void Inference::get_logits(float* logits) {
+    auto& cfg = model->cfg;
+    vk_backend->waitFence();
+    VkDeviceSize logits_offset = readback_flip ? 0 : 1048576;
+    void* ptr = (uint8_t*)vk_backend->getReadbackPtr() + logits_offset;
+    memcpy(logits, ptr, cfg.vocab_size * 4);
+    readback_flip = 1 - readback_flip;
+}#include "tokenizer.h"
+#include <cctype>
+#include <algorithm>
+#include <cstring>
+#include <regex>
+#include <climits>
+
+void Tokenizer::initByteEncoder() {
+    std::vector<int> bs;
+    for (int b = '!'; b <= '~'; b++) bs.push_back(b);
+    for (int b = 0xA1; b <= 0xAC; b++) bs.push_back(b);
+    for (int b = 0xAE; b <= 0xFF; b++) bs.push_back(b);
+    std::vector<int> cs = bs;
+    int n = 0;
+    for (int b = 0; b < 256; b++) {
+        if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
+            bs.push_back(b);
+            cs.push_back(256 + n);
+            n++;
+        }
+    }
+    for (size_t i = 0; i < bs.size() && i < 256; i++) {
+        int cp = cs[i];
+        if (cp < 0x80) byte_encoder_[bs[i]] = std::string(1, (char)cp);
+        else if (cp < 0x800) {
+            byte_encoder_[bs[i]] = std::string{(char)(0xC0 | (cp >> 6)), (char)(0x80 | (cp & 0x3F))};
+        } else {
+            byte_encoder_[bs[i]] = std::string{(char)(0xE0 | (cp >> 12)),
+                                                (char)(0x80 | ((cp >> 6) & 0x3F)),
+                                                (char)(0x80 | (cp & 0x3F))};
+        }
+    }
+}
+
+bool Tokenizer::load(const GGUFFile& gf) {
+    initByteEncoder();
+
+    auto* model = gf.get("tokenizer.ggml.model");
+    std::string model_type = model ? model->s : "gpt2";
+
+    auto* tokens = gf.get("tokenizer.ggml.tokens");
+    auto* types = gf.get("tokenizer.ggml.token_type");
+    if (!tokens) { fprintf(stderr, "No tokenizer tokens in GGUF\n"); return false; }
+
+    vocab_.resize(tokens->arr.size());
+    for (size_t i = 0; i < tokens->arr.size(); i++) {
+        vocab_[i] = tokens->arr[i].s;
+        token_to_id_[tokens->arr[i].s] = i;
+        int tt = types ? types->arr[i].i : 0;
+        if (tt >= 2) {
+            special_tokens_[tokens->arr[i].s] = i;
+        }
+    }
+    vocab_size = vocab_.size();
+
+    auto* merges = gf.get("tokenizer.ggml.merges");
+    if (merges) {
+        for (size_t i = 0; i < merges->arr.size(); i++) {
+            std::string m = merges->arr[i].s;
+            auto sp = m.find(' ');
+            if (sp == std::string::npos) continue;
+            std::string a = m.substr(0, sp);
+            std::string b = m.substr(sp + 1);
+            auto ia = token_to_id_.find(a);
+            auto ib = token_to_id_.find(b);
+            if (ia != token_to_id_.end() && ib != token_to_id_.end()) {
+                merge_rank_[pairKey(ia->second, ib->second)] = i;
+            }
+        }
+    }
+
+    auto* bos = gf.get("tokenizer.ggml.bos_token_id");
+    auto* eos = gf.get("tokenizer.ggml.eos_token_id");
+    auto* ab = gf.get("tokenizer.ggml.add_bos_token");
+    bos_id = bos ? bos->i32() : 0;
+    eos_id = eos ? eos->i32() : 0;
+    add_bos = ab ? ab->b() : false;
+
+    // Initialize byte_token_id_ lookup array
+    for (int b = 0; b < 256; b++) {
+        byte_token_id_[b] = -1;
+        auto it = token_to_id_.find(byte_encoder_[b]);
+        if (it != token_to_id_.end()) {
+            byte_token_id_[b] = it->second;
+        }
+    }
+
+    printf("Tokenizer: %s, vocab=%d, merges=%zu, bos=%d, eos=%d, add_bos=%d\n",
+           model_type.c_str(), vocab_size, merges ? merges->arr.size() : 0,
+           bos_id, eos_id, add_bos);
+    return true;
+}
+
+std::vector<std::string> Tokenizer::pretokenize(const std::string& text) const {
+    std::vector<std::string> result;
+    size_t i = 0;
+    size_t n = text.size();
+
+    auto isLetter = [](unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80; };
+    auto isDigit  = [](unsigned char c) { return c >= '0' && c <= '9'; };
+    auto isSpace  = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; };
+
+    while (i < n) {
+        if (text[i] == '\'' && i + 1 < n) {
+            char c = text[i+1];
+            if (c == 's' || c == 't' || c == 'm' || c == 'd') {
+                result.push_back(text.substr(i, 2)); i += 2; continue;
+            }
+            if (i + 2 < n && ((c == 'r' && text[i+2] == 'e') ||
+                              (c == 'v' && text[i+2] == 'e') ||
+                              (c == 'l' && text[i+2] == 'l'))) {
+                result.push_back(text.substr(i, 3)); i += 3; continue;
+            }
+        }
+
+        size_t start = i;
+        if (text[i] == ' ') i++;
+        
+        if (i < n && isLetter((unsigned char)text[i])) {
+            while (i < n && isLetter((unsigned char)text[i])) i++;
+            result.push_back(text.substr(start, i - start));
+            continue;
+        }
+        if (i < n && isDigit((unsigned char)text[i])) {
+            while (i < n && isDigit((unsigned char)text[i])) i++;
+            result.push_back(text.substr(start, i - start));
+            continue;
+        }
+        if (i < n && !isSpace((unsigned char)text[i])) {
+            while (i < n && !isSpace((unsigned char)text[i]) &&
+                   !isLetter((unsigned char)text[i]) && !isDigit((unsigned char)text[i])) i++;
+            result.push_back(text.substr(start, i - start));
+            continue;
+        }
+        
+        // If we consumed a leading space but didn't find a word/digit/symbol to attach it to,
+        // it means we hit the end of the string or more spaces. Group them together.
+        if (i > start) {
+            while (i < n && isSpace((unsigned char)text[i])) i++;
+            result.push_back(text.substr(start, i - start));
+            continue;
+        }
+        
+        if (i < n && isSpace((unsigned char)text[i])) {
+            while (i < n && isSpace((unsigned char)text[i])) i++;
+            result.push_back(text.substr(start, i - start));
+            continue;
+        }
+        
+        i = start + 1;
+    }
+    return result;
+}
+
+std::vector<int> Tokenizer::bpe(const std::string& token) const {
+    // Byte-encode the token string
+    std::string encoded;
+    for (unsigned char c : token) encoded += byte_encoder_[c];
+
+    // Direct lookup first
+    auto it = token_to_id_.find(encoded);
+    if (it != token_to_id_.end()) return {it->second};
+
+    // FIX: Correct BPE initialization. Must start with purely byte-level tokens.
+    std::vector<int> ids;
+    for (unsigned char c : token) {
+        if (byte_token_id_[c] >= 0) {
+            ids.push_back(byte_token_id_[c]);
+        }
+    }
+
+    // Iteratively apply the lowest rank merge
+    if (merge_rank_.empty()) return ids;
+
+    while (ids.size() > 1) {
+        int best_rank = INT_MAX;
+        int best_idx = -1;
+        for (size_t j = 0; j + 1 < ids.size(); j++) {
+            auto it = merge_rank_.find(pairKey(ids[j], ids[j+1]));
+            if (it != merge_rank_.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = j;
+            }
+        }
+        if (best_idx < 0) break;
+
+        std::string merged = vocab_[ids[best_idx]] + vocab_[ids[best_idx+1]];
+        auto mit = token_to_id_.find(merged);
+        if (mit == token_to_id_.end()) break;
+
+        ids[best_idx] = mit->second;
+        ids.erase(ids.begin() + best_idx + 1);
+    }
+
+    return ids;
+}
+
+std::vector<int> Tokenizer::encode(const std::string& text) const {
+    std::vector<int> result;
+
+    if (add_bos) result.push_back(bos_id);
+
+    size_t search_pos = 0;
+    while (search_pos < text.size()) {
+        bool found_special = false;
+        for (auto& [tok, id] : special_tokens_) {
+            if (search_pos + tok.size() <= text.size() &&
+                text.compare(search_pos, tok.size(), tok) == 0) {
+                result.push_back(id);
+                search_pos += tok.size();
+                found_special = true;
+                break;
+            }
+        }
+        if (found_special) continue;
+
+        size_t next_special = text.size();
+        for (auto& [tok, id] : special_tokens_) {
+            size_t p = text.find(tok, search_pos);
+            if (p != std::string::npos && p < next_special) next_special = p;
+        }
+
+        std::string segment = text.substr(search_pos, next_special - search_pos);
+        auto pretokens = pretokenize(segment);
+        for (auto& pt : pretokens) {
+            auto ids = bpe(pt);
+            for (auto id : ids) result.push_back(id);
+        }
+        search_pos = next_special;
+    }
+
+    return result;
+}
+
+std::string Tokenizer::decode(const std::vector<int>& ids) const {
+    std::string result;
+    static std::unordered_map<std::string, uint8_t> byte_decoder;
+    if (byte_decoder.empty()) {
+        Tokenizer* self = const_cast<Tokenizer*>(this);
+        for (int b = 0; b < 256; b++) {
+            byte_decoder[self->byte_encoder_[b]] = (uint8_t)b;
+        }
+    }
+
+    for (int id : ids) {
+        if (id < 0 || id >= (int)vocab_.size()) continue;
+        const std::string& tok = vocab_[id];
+        size_t i = 0;
+        while (i < tok.size()) {
+            bool decoded = false;
+            for (int l = std::min((size_t)3, tok.size() - i); l >= 1; l--) {
+                std::string sub = tok.substr(i, l);
+                auto it = byte_decoder.find(sub);
+                if (it != byte_decoder.end()) {
+                    result += (char)it->second;
+                    i += l;
+                    decoded = true;
+                    break;
+                }
+            }
+            if (!decoded) {
+                result += tok[i];
+                i++;
+            }
+        }
+    }
+    return result;
+}#include "vulkan_backend.h"
+#include <iostream>
+#include <cstring>
+#include <stdexcept>
+#include <algorithm>
+
+uint32_t findMemoryType(VkPhysicalDevice phys, uint32_t typeFilter, VkMemoryPropertyFlags props) {
+    VkPhysicalDeviceMemoryProperties memProps;
+    vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
+    for (uint32_t i = 0; i < memProps.memoryTypeCount; i++) {
+        if ((typeFilter & (1 << i)) && (memProps.memoryTypes[i].propertyFlags & props) == props) {
+            return i;
+        }
+    }
+    throw std::runtime_error("Failed to find suitable memory type!");
+}
+
+void VulkanBackend::fillBuffer(VkBuffer buffer, VkDeviceSize size, uint32_t data) {
+    vkCmdFillBuffer(commandBuffer_, buffer, 0, size, data);
+}
+
+void VulkanBackend::init() {
+    VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    appInfo.apiVersion = VK_API_VERSION_1_1;
+    
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &appInfo;
+    if (vkCreateInstance(&ici, nullptr, &instance_) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to create Vulkan instance");
+    }
+
+    uint32_t gpuCount = 0;
+    vkEnumeratePhysicalDevices(instance_, &gpuCount, nullptr);
+    std::vector<VkPhysicalDevice> gpus(gpuCount);
+    vkEnumeratePhysicalDevices(instance_, &gpuCount, gpus.data());
+    physicalDevice_ = gpus[0];
+
+    uint32_t qFamCount = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &qFamCount, nullptr);
+    std::vector<VkQueueFamilyProperties> qFams(qFamCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &qFamCount, qFams.data());
+    
+    uint32_t computeQFam = 0;
+    for (uint32_t i = 0; i < qFamCount; i++) {
+        if (qFams[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { computeQFam = i; break; }
+    }
+
+    float qPrio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueFamilyIndex = computeQFam;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &qPrio;
+
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    vkCreateDevice(physicalDevice_, &dci, nullptr, &device_);
+    vkGetDeviceQueue(device_, computeQFam, 0, &computeQueue_);
+
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = computeQFam;
+    vkCreateCommandPool(device_, &cpci, nullptr, &commandPool_);
+
+    VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbai.commandPool = commandPool_;
+    cbai.commandBufferCount = 1;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    vkAllocateCommandBuffers(device_, &cbai, &commandBuffer_);
+
+    VkDescriptorPoolSize poolSizes[] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 100000 } };
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dpci.maxSets = 10000;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = poolSizes;
+    vkCreateDescriptorPool(device_, &dpci, nullptr, &descPool_);
+
+    VkDescriptorSetLayoutBinding bindings[8] = {};
+    for (int i=0; i<8; i++) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dslci.bindingCount = 8;
+    dslci.pBindings = bindings;
+    vkCreateDescriptorSetLayout(device_, &dslci, nullptr, &descSetLayout_);
+
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.size = 128;
+    
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &descSetLayout_;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    vkCreatePipelineLayout(device_, &plci, nullptr, &pipelineLayout_);
+
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    if (vkCreateFence(device_, &fci, nullptr, &fence_) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to create fence");
+    }
+
+    dummy_buf = createBuffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    void* mapped_dummy;
+    vkMapMemory(device_, bufferMemMap_[dummy_buf], 0, 4096, 0, &mapped_dummy);
+    memset(mapped_dummy, 0, 4096);
+    vkUnmapMemory(device_, bufferMemMap_[dummy_buf]);
+
+    // Persistently mapped Staging Buffer
+    stagingBuffer_ = createBuffer(stagingSize_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    stagingMem_ = bufferMemMap_[stagingBuffer_];
+    vkMapMemory(device_, stagingMem_, 0, stagingSize_, 0, &stagingMapped_);
+
+    // Persistently mapped Readback Buffer (4 MB, enough for 2x 128k vocab floats)
+    VkDeviceSize rbSize = 4 * 1024 * 1024;
+    readbackBuffer_ = createBuffer(rbSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    readbackMem_ = bufferMemMap_[readbackBuffer_];
+    vkMapMemory(device_, readbackMem_, 0, rbSize, 0, &readbackMapped_);
+}       
+
+VkBuffer VulkanBackend::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props) {
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf;
+    if (vkCreateBuffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to create buffer");
+    }
+    
+    VkMemoryRequirements memReq;
+    vkGetBufferMemoryRequirements(device_, buf, &memReq);
+    
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = memReq.size;
+    mai.memoryTypeIndex = findMemoryType(physicalDevice_, memReq.memoryTypeBits, props);
+    
+    VkDeviceMemory mem;
+    if (vkAllocateMemory(device_, &mai, nullptr, &mem) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to allocate buffer memory");
+    }
+    vkBindBufferMemory(device_, buf, mem, 0);
+    
+    bufferMemMap_[buf] = mem;
+    return buf;
+}
+
+void VulkanBackend::uploadData(VkBuffer dst, const void* data, VkDeviceSize size) {
+    VkDeviceSize offset = 0;
+    while (offset < size) {
+        stagingOffset_ = (stagingOffset_ + 255) & ~255; // Align to 256 bytes
+        if (stagingOffset_ + size > stagingSize_) {
+            endAndSubmitCommandBuffer();
+            waitFence();
+            beginCommandBuffer();
+            stagingOffset_ = (stagingOffset_ + 255) & ~255;
+        }
+        
+        VkDeviceSize chunk = std::min(size - offset, stagingSize_ - stagingOffset_);
+        memcpy((uint8_t*)stagingMapped_ + stagingOffset_, (const uint8_t*)data + offset, chunk);
+        
+        VkBufferCopy region{stagingOffset_, offset, chunk};
+        vkCmdCopyBuffer(commandBuffer_, stagingBuffer_, dst, 1, &region);
+        
+        stagingOffset_ += chunk;
+        offset += chunk;
+    }
+}
+
+void VulkanBackend::readbackData(VkBuffer src, VkDeviceSize dst_offset, VkDeviceSize size) {
+    VkBufferCopy region{0, dst_offset, size};
+    vkCmdCopyBuffer(commandBuffer_, src, readbackBuffer_, 1, &region);
+}
+
+VkShaderModule VulkanBackend::createShader(const std::vector<uint32_t>& spirv) {
+    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smci.codeSize = spirv.size() * 4;
+    smci.pCode = spirv.data();
+    VkShaderModule mod;
+    vkCreateShaderModule(device_, &smci, nullptr, &mod);
+    return mod;
+}
+
+void VulkanBackend::beginCommandBuffer() {
+    waitFence();
+    vkResetFences(device_, 1, &fence_);
+    vkResetCommandBuffer(commandBuffer_, 0);
+    VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(commandBuffer_, &cbbi);
+    stagingOffset_ = 0; // Safe to reset since GPU is idle
+}
+
+// FIXED: Only include transfer stages when explicitly requested
+void VulkanBackend::barrier(const std::vector<VkBuffer>& bufs, bool include_transfer) {
+    if (bufs.empty()) return;
+
+    std::vector<VkBufferMemoryBarrier> bmb;
+    bmb.reserve(bufs.size());
+    
+    VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkAccessFlags srcMask = VK_ACCESS_SHADER_WRITE_BIT;
+    VkAccessFlags dstMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+    if (include_transfer) {
+        srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dstStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+        srcMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        dstMask |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+
+    for (VkBuffer b : bufs) {
+        if (b == VK_NULL_HANDLE) continue;
+        VkBufferMemoryBarrier bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        bar.srcAccessMask = srcMask;
+        bar.dstAccessMask = dstMask;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.buffer = b;
+        bar.offset = 0;
+        bar.size = VK_WHOLE_SIZE;
+        bmb.push_back(bar);
+    }
+    if (bmb.empty()) return;
+
+    vkCmdPipelineBarrier(commandBuffer_,
+        srcStage, dstStage,
+        0, 0, nullptr,
+        (uint32_t)bmb.size(), bmb.data(),
+        0, nullptr);
+}
+
+void VulkanBackend::dispatch(VkShaderModule shader, uint32_t groupX, uint32_t groupY, uint32_t groupZ,
+                             const std::vector<VkBuffer>& bindings, const void* pushConstData, size_t pushConstSize) {
+    VkPipeline pipeline;
+    auto it = pipelineCache_.find(shader);
+    if (it != pipelineCache_.end()) {
+        pipeline = it->second;
+    } else {
+        VkComputePipelineCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        pci.stage.module = shader;
+        pci.stage.pName = "main";
+        pci.layout = pipelineLayout_;
+        if (vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline) != VK_SUCCESS) {
+            throw std::runtime_error("Failed to create compute pipeline");
+        }
+        pipelineCache_[shader] = pipeline;
+    }
+
+    // 1. Build the cache key
+    DescSetKey key;
+    key.shader = shader;
+    for (int i = 0; i < 8; i++) {
+        key.b[i] = (i < bindings.size() && bindings[i] != VK_NULL_HANDLE) ? bindings[i] : dummy_buf;
+    }
+
+    // 2. Find or create the descriptor set
+    VkDescriptorSet descSet;
+    auto descIt = descSetCache_.find(key);
+    if (descIt != descSetCache_.end()) {
+        descSet = descIt->second;
+    } else {
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsai.descriptorPool = descPool_;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &descSetLayout_;
+        if (vkAllocateDescriptorSets(device_, &dsai, &descSet) != VK_SUCCESS) {
+            throw std::runtime_error("Failed to allocate descriptor set");
+        }
+
+        VkDescriptorBufferInfo bufInfos[8];
+        VkWriteDescriptorSet writes[8];
+        for (size_t i = 0; i < 8; i++) {
+            bufInfos[i] = {key.b[i], 0, VK_WHOLE_SIZE};
+            writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            writes[i].dstSet = descSet;
+            writes[i].dstBinding = i;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].descriptorCount = 1;
+            writes[i].pBufferInfo = &bufInfos[i];
+        }
+        vkUpdateDescriptorSets(device_, 8, writes, 0, nullptr);
+        descSetCache_[key] = descSet;
+    }
+
+    // 3. Dispatch
+    vkCmdBindPipeline(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descSet, 0, nullptr);
+    if (pushConstData && pushConstSize > 0) {
+        vkCmdPushConstants(commandBuffer_, pipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushConstSize, pushConstData);
+    }
+    vkCmdDispatch(commandBuffer_, groupX, groupY, groupZ);
+}
+
+void VulkanBackend::endAndSubmitCommandBuffer() {
+    vkEndCommandBuffer(commandBuffer_);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &commandBuffer_;
+    vkQueueSubmit(computeQueue_, 1, &si, fence_);
+}
+
+void VulkanBackend::waitFence() {
+    vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+    // We no longer free descriptor sets per-frame, they are cached!
+    for (auto p : pendingPipelines_) vkDestroyPipeline(device_, p, nullptr);
+    pendingPipelines_.clear();
+}
+
+void VulkanBackend::waitIdle() {
+    waitFence();
+}
+
+void VulkanBackend::cleanup() {
+    waitIdle();
+    
+    if (stagingMapped_) vkUnmapMemory(device_, stagingMem_);
+    if (readbackMapped_) vkUnmapMemory(device_, readbackMem_);
+
+    if (fence_) vkDestroyFence(device_, fence_, nullptr);
+    for (auto& pair : pipelineCache_) vkDestroyPipeline(device_, pair.second, nullptr);
+    for (auto& pair : bufferMemMap_) {
+        vkDestroyBuffer(device_, pair.first, nullptr);
+        vkFreeMemory(device_, pair.second, nullptr);
+    }
+    vkDestroyDescriptorPool(device_, descPool_, nullptr);
+    vkDestroyDescriptorSetLayout(device_, descSetLayout_, nullptr);
+    vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
+    vkDestroyCommandPool(device_, commandPool_, nullptr);
+    vkDestroyDevice(device_, nullptr);
+    vkDestroyInstance(instance_, nullptr);
+}
